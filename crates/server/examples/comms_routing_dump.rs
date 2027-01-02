@@ -29,15 +29,19 @@ use std::path::{Path, PathBuf};
 // ---------------------------------------------------------------------------------------------
 
 /// Redaction categories, in the order they are applied.
-const CATEGORIES: [&str; 8] = [
+const CATEGORIES: [&str; 12] = [
     "secret_handle",
     "url",
     "email",
+    "url_bare",
     "jwt",
     "prefixed_token",
+    "credential",
     "long_hex",
     "long_base64",
+    "opaque_key",
     "phone",
+    "long_number",
 ];
 
 type Counts = BTreeMap<&'static str, usize>;
@@ -46,11 +50,16 @@ struct Redactor {
     secret: Regex,
     url: Regex,
     email: Regex,
+    url_bare: Regex,
     jwt: Regex,
     prefixed: Regex,
+    bearer: Regex,
+    assignment: Regex,
     hex: Regex,
+    opaque: Regex,
     base64: Regex,
     phone: Regex,
+    long_number: Regex,
 }
 
 /// Host of a URL for the `[URL:<host>]` placeholder, or `None` when it doesn't look like a
@@ -82,23 +91,48 @@ impl Redactor {
             secret: re(r"\{\{\s*secret:[^}]*\}\}"),
             url: re(r#"(?i)\b(?:https?|wss?|ftp|ssh|git)://[^\s<>"'`]+"#),
             email: re(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b"),
+            // Scheme-less URLs: `www.host[/…]` or `host.tld/…`. Group 1 is the preceding char (so
+            // a `[URL:host]` placeholder or a path segment is never re-matched); group 2 the URL.
+            url_bare: re(concat!(
+                r#"(?i)(^|[^\w:/.@\[-])("#,
+                r#"www\.[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:[/?#][^\s<>"'`]*)?"#,
+                r#"|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}[/?#][^\s<>"'`]*)"#
+            )),
             jwt: re(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
             prefixed: re(concat!(
                 r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}",
+                r"|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}",
                 r"|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
                 r"|github_pat_[A-Za-z0-9_]{20,}",
+                r"|glpat-[A-Za-z0-9_-]{16,}",
+                r"|hf_[A-Za-z0-9]{20,}",
                 r"|xox[abposr]-[A-Za-z0-9-]{10,}",
                 r"|AKIA[0-9A-Z]{16}",
                 r"|AIza[0-9A-Za-z_-]{30,})"
             )),
+            // `Bearer <value>`: group 1 keeps the keyword and spacing.
+            bearer: re(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
+            // `password=…`, `api_key: …`, `"token": "…"`, `GITHUB_TOKEN=…` (no leading `\b`, so
+            // env-style prefixes match too): group 1 keeps the key and separator. Values
+            // starting with `[` are already placeholders.
+            assignment: re(concat!(
+                r#"(?i)((?:api[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret"#,
+                r#"|(?:auth|access|refresh|api)[_-]?token|token|secret|password|passwd|pwd)"#,
+                r#""?\s*[:=]\s*"?)[^\s"',;\[\]{}]{4,}"#
+            )),
             hex: re(r"\b[0-9a-fA-F]{32,}\b"),
+            opaque: re(r"\b[A-Za-z0-9_-]{24,}"),
             base64: re(r"[A-Za-z0-9+/_-]{40,}={0,2}"),
             phone: re(concat!(
                 r"\+\d{1,3}[\s.-]?\(?\d{1,4}\)?(?:[\s.-]?\d{2,4}){2,4}\b",
+                r"|\b00\d{1,3}[\s.-]?\d{1,4}(?:[\s.-]?\d{2,4}){2,4}\b",
                 r"|\(\d{3}\)\s?\d{3}[\s.-]\d{4}\b",
                 r"|\b\d{3}[\s.-]\d{3}[\s.-]\d{4}\b",
+                r"|\b0\d{2,3}-\d{7,8}\b",
                 r"|\b1[3-9]\d{9}\b"
             )),
+            // Any 10+ digit run, even inside a word (`v1735833600`, `id_4155550134`).
+            long_number: re(r"\d{10,}"),
         }
     }
 
@@ -126,8 +160,14 @@ impl Redactor {
             Some(url_host(&c[0]).map_or_else(|| "[URL]".into(), |h| format!("[URL:{h}]")))
         });
         apply(&self.email, "email", &|_| Some("[EMAIL]".into()));
+        apply(&self.url_bare, "url_bare", &|c| {
+            let rep = url_host(&c[2]).map_or_else(|| "[URL]".into(), |h| format!("[URL:{h}]"));
+            Some(format!("{}{rep}", &c[1]))
+        });
         apply(&self.jwt, "jwt", &|_| Some("[TOKEN]".into()));
         apply(&self.prefixed, "prefixed_token", &|_| Some("[TOKEN]".into()));
+        apply(&self.bearer, "credential", &|c| Some(format!("{}[REDACTED]", &c[1])));
+        apply(&self.assignment, "credential", &|c| Some(format!("{}[REDACTED]", &c[1])));
         apply(&self.hex, "long_hex", &|_| Some("[HEX]".into()));
         apply(&self.base64, "long_base64", &|c| {
             let s = &c[0];
@@ -136,7 +176,16 @@ impl Redactor {
                 && s.chars().any(|ch| ch.is_ascii_lowercase());
             mixed.then(|| "[BASE64]".into())
         });
+        // Opaque keys: 24+ chars mixing letters with 2+ digits (UUIDs included on purpose;
+        // snake_case identifiers with at most one digit are kept).
+        apply(&self.opaque, "opaque_key", &|c| {
+            let s = &c[0];
+            let digits = s.chars().filter(char::is_ascii_digit).count();
+            let letters = s.chars().filter(char::is_ascii_alphabetic).count();
+            (digits >= 2 && letters >= 1).then(|| "[KEY]".into())
+        });
         apply(&self.phone, "phone", &|_| Some("[PHONE]".into()));
+        apply(&self.long_number, "long_number", &|_| Some("[NUMBER]".into()));
         out
     }
 }
@@ -191,6 +240,9 @@ struct Prepared {
     direction: Option<Direction>,
     /// Redacted body, tags intact (what history snippets are built from).
     body: String,
+    /// Redacted `sender_name` / `recipient_alias` (the alias can hold a session title).
+    sender_name: String,
+    recipient_alias: String,
     /// The row's `message`: for user→space rows the server's mention stripping is applied to the
     /// raw body and then redacted; other rows are never mention-stripped by the server, so it is
     /// the redacted body as-is.
@@ -307,12 +359,15 @@ fn build_dump(store: &SessionStore) -> Result<Dump, String> {
                 counts = body_counts.clone();
                 body.clone()
             };
+            // Attachment names, sender and recipient alias: counted per row and feed-wide.
             let mut name_counts = Counts::new();
             let attachment_filenames = item
                 .attachments
                 .iter()
                 .map(|a| redactor.redact(&a.filename, &mut name_counts))
                 .collect();
+            let sender_name = redactor.redact(&item.sender_name, &mut name_counts);
+            let recipient_alias = redactor.redact(&item.recipient_alias, &mut name_counts);
             add_counts(&mut counts, &name_counts);
             add_counts(&mut feed_redactions, &body_counts);
             add_counts(&mut feed_redactions, &name_counts);
@@ -321,6 +376,8 @@ fn build_dump(store: &SessionStore) -> Result<Dump, String> {
                 recipient_space_ids,
                 direction,
                 body,
+                sender_name,
+                recipient_alias,
                 message,
                 attachment_filenames,
                 counts,
@@ -329,11 +386,13 @@ fn build_dump(store: &SessionStore) -> Result<Dump, String> {
         .collect();
 
     // History source: every feed row (compaction markers included, as in the live tail), in
-    // `created_at ASC, id ASC` order, with redacted bodies.
+    // `created_at ASC, id ASC` order, with redacted body, sender and recipient alias.
     let history_items: Vec<CommsFeedItemRecord> = prepared
         .iter()
         .map(|p| CommsFeedItemRecord {
             body: p.body.clone(),
+            sender_name: p.sender_name.clone(),
+            recipient_alias: p.recipient_alias.clone(),
             ..p.item.clone()
         })
         .collect();
@@ -366,6 +425,9 @@ fn build_dump(store: &SessionStore) -> Result<Dump, String> {
         let thread_id = item.thread_id.as_deref().filter(|t| !t.trim().is_empty());
 
         // ---- all_messages.jsonl (every direction, context + labels) ----
+        // Space names are redacted too (counted here); the sender / alias fallbacks already are.
+        let mut name_counts = Counts::new();
+        let mut name = |s: &str| redactor.redact(s, &mut name_counts);
         let (sender, recipients): (String, Vec<String>) = match direction {
             Direction::UserToSpace => {
                 let has_ids = matches!(&p.recipient_space_ids, Ok(Some(ids)) if !ids.is_empty());
@@ -376,11 +438,11 @@ fn build_dump(store: &SessionStore) -> Result<Dump, String> {
                     recorded_target_ids(p)
                         .iter()
                         .map(|id| match space_names.get(id.as_str()) {
-                            Some(name) => name.to_string(),
+                            Some(space) => name(space),
                             None if Some(id) == item.recipient_space_id.as_ref() => item
                                 .recipient_space_name
-                                .clone()
-                                .unwrap_or_else(|| id.clone()),
+                                .as_deref()
+                                .map_or_else(|| id.clone(), &mut name),
                             None => id.clone(),
                         })
                         .collect()
@@ -389,20 +451,24 @@ fn build_dump(store: &SessionStore) -> Result<Dump, String> {
             }
             Direction::SpaceToUser => (
                 item.sender_space_name
-                    .clone()
-                    .unwrap_or_else(|| item.sender_name.clone()),
+                    .as_deref()
+                    .map_or_else(|| p.sender_name.clone(), &mut name),
                 vec!["user".into()],
             ),
-            Direction::SpaceToSpace => (
-                item.sender_space_name
-                    .clone()
-                    .unwrap_or_else(|| item.sender_name.clone()),
-                vec![item
-                    .recipient_space_name
-                    .clone()
-                    .unwrap_or_else(|| item.recipient_alias.trim_start_matches('@').to_string())],
-            ),
+            Direction::SpaceToSpace => {
+                let sender = item
+                    .sender_space_name
+                    .as_deref()
+                    .map_or_else(|| p.sender_name.clone(), &mut name);
+                let recipient = item.recipient_space_name.as_deref().map_or_else(
+                    || p.recipient_alias.trim_start_matches('@').to_string(),
+                    &mut name,
+                );
+                (sender, vec![recipient])
+            }
         };
+        add_counts(&mut dump.all_stats.redactions, &name_counts);
+        add_counts(&mut dump.feed_redactions, &name_counts);
         dump.all_messages.push(json!({
             "id": item.id,
             "created_at": item.created_at,
@@ -756,15 +822,30 @@ isn't in the router's target list; `other_routed_by` = an unknown `routed_by` va
 
 ## Redaction
 
-Applied to every body, attachment filename, and space description before anything is written
-(and before history snippets are truncated), in this order: `{{{{secret:…}}}}` handles →
-`[SECRET]`; URLs → `[URL:<host>]` (host only); emails → `[EMAIL]`; JWTs and prefixed keys
-(`sk-`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`, `github_pat_`, `xox*-`, `AKIA…`, `AIza…`) →
-`[TOKEN]`; hex runs ≥32 → `[HEX]`; base64-like runs ≥40 with mixed case and digits →
-`[BASE64]`; phone numbers (international `+…`, `(xxx) xxx-xxxx`, `xxx-xxx-xxxx`, CN mobile) →
-`[PHONE]`. Counts are in the summary above (per file, and over all feed rows, each counted once).
-Redaction is heuristic: expect some false positives (e.g. 32+ char commit hashes, long mixed-case
-paths) and possibly misses (unusual token formats).
+Applied to every body, sender name, recipient alias (which can hold a worker session's title),
+attachment filename, space name, and space description before anything is written (and before
+history snippets are truncated), so `history`, `prompt` and `all_messages` sender/recipients are
+covered. Order and placeholders (categories as in the counts):
+1. `secret_handle`: `{{{{secret:…}}}}` handles → `[SECRET]`.
+2. `url`: `scheme://…` → `[URL:<host>]`, host only (`[URL]` when the host looks malformed).
+3. `email` → `[EMAIL]`.
+4. `url_bare`: scheme-less `www.host[/…]` and `host.tld/…` → `[URL:<host>]`.
+5. `jwt` and `prefixed_token` (`sk-…`, `sk_/rk_/pk_live|test_…`, `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`,
+   `github_pat_`, `glpat-`, `hf_`, `xox*-`, `AKIA…`, `AIza…`) → `[TOKEN]`.
+6. `credential`: the value after `Bearer`, or after `password`/`passwd`/`pwd`/`token`/`secret`/
+   `api_key`/`access_key`/`client_secret`/`*_token` followed by `:` or `=` → `[REDACTED]`.
+7. `long_hex`: hex runs ≥32 → `[HEX]`.
+8. `long_base64`: runs ≥40 with upper, lower and digits → `[BASE64]`.
+9. `opaque_key`: runs ≥24 of `[A-Za-z0-9_-]` with a letter and ≥2 digits (UUIDs included) →
+   `[KEY]`.
+10. `phone`: `+…` and `00…` international, `(xxx) xxx-xxxx`, `xxx-xxx-xxxx`, CN landline
+    `0xx(x)-xxxxxxx(x)`, CN mobile → `[PHONE]`.
+11. `long_number`: any other run of ≥10 digits, even inside a word → `[NUMBER]`.
+
+Counts are in the summary above: per file (message, attachment names, sender, alias), over all
+feed rows (each field once), and for space descriptions. Redaction is heuristic and leans towards
+over-masking: expect false positives (commit hashes, UUIDs, long ids and timestamps, some
+`name.ext/` paths) and possibly misses (unusual token formats, secrets in prose).
 
 ## Caveats
 
@@ -781,7 +862,12 @@ paths) and possibly misses (unusual token formats).
 - Grouped (`@all` / multi-target) rows record only the targets that were actually delivered, so a
   partial delivery failure shrinks `true_targets`.
 - User→space bodies are already stored mention-stripped by the send handler; the dump re-applies
-  the same stripping (a no-op for them) to catch legacy rows, and then redacts.
+  the same stripping to catch legacy rows, and then redacts. Re-stripping uses **today's** space
+  names, so (rarely) a leading or trailing `@word` that has since become a space name is removed
+  from real text, and a legacy `@OldName` tag for a since-renamed space is kept, leaving a hint at
+  the label in the eval input.
+- All tables are read in one read transaction, so spaces, targets and the feed are a consistent
+  snapshot.
 - `history` uses rows as stored now; rows deleted since (e.g. removed inter-space messages) are
   missing from it.
 "#,
@@ -790,6 +876,49 @@ paths) and possibly misses (unusual token formats).
         excluded = fmt_map(&dump.excluded_source_kinds),
         summary = summary(dump),
     )
+}
+
+/// Canonical form of `path` for containment checks: symlinks resolved on the longest existing
+/// ancestor (the rest appended lexically), lowercased on case-insensitive platforms.
+fn canonical_key(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    let base = loop {
+        if let Ok(canon) = std::fs::canonicalize(existing) {
+            break canon;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => break existing.to_path_buf(),
+        }
+    };
+    let full = rest.iter().rev().fold(base, |acc, name| acc.join(name));
+    if cfg!(any(target_os = "macos", windows)) {
+        PathBuf::from(full.to_string_lossy().to_lowercase())
+    } else {
+        full
+    }
+}
+
+/// Refuses an output dir that is a symlink or resolves inside any `protected` dir.
+fn check_out_dir(out_dir: &Path, protected: &[PathBuf]) -> Result<(), String> {
+    if std::fs::symlink_metadata(out_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("refusing a symlinked output dir {}", out_dir.display()));
+    }
+    let out = canonical_key(out_dir);
+    for dir in protected {
+        let key = canonical_key(dir);
+        if out.starts_with(&key) {
+            return Err(format!(
+                "refusing to write inside the data dir {}",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
@@ -816,18 +945,21 @@ fn main() -> Result<(), String> {
             .into_owned(),
     };
     let out_dir = horsie_core::expand_and_normalize_path(&out_raw, home.as_deref(), cwd.as_deref());
-    if out_dir.starts_with(&data_dir) {
-        return Err(format!(
-            "refusing to write inside the data dir {}",
-            data_dir.display()
-        ));
-    }
+    // Never write into the data dir in use, the configured/default one, or `~/.horsie`, after
+    // resolving symlinks (and case, on case-insensitive filesystems).
+    let mut protected = vec![data_dir.clone(), horsie_core::resolve_data_dir(None)];
+    protected.extend(home.as_ref().map(|h| h.join(".horsie")));
+    check_out_dir(&out_dir, &protected)?;
 
     let store = SessionStore::open_read_only(&data_dir).map_err(|e| e.to_string())?;
-    let dump = build_dump(&store)?;
+    let dump = store
+        .with_read_snapshot(|| build_dump(&store))
+        .map_err(|e| e.to_string())??;
     drop(store);
 
     create_private_dir(&out_dir).map_err(|e| e.to_string())?;
+    // Re-check now that the dir exists, in case it raced into a symlink.
+    check_out_dir(&out_dir, &protected)?;
     let io = |r: std::io::Result<()>| r.map_err(|e| e.to_string());
     io(write_jsonl(&out_dir.join("dataset.jsonl"), &dump.dataset))?;
     io(write_jsonl(&out_dir.join("auto_routed.jsonl"), &dump.auto_routed))?;
@@ -861,7 +993,7 @@ mod tests {
 
     #[test]
     fn redaction_masks_each_category_and_counts_hits() {
-        let cases: [(&str, &str, &str); 13] = [
+        let cases: &[(&str, &str, &str)] = &[
             ("see https://alice:p/ss@internal.corp/x", "see [URL]", "url"),
             ("use {{secret:OPENAI_KEY}} here", "use [SECRET] here", "secret_handle"),
             (
@@ -891,8 +1023,40 @@ mod tests {
             ),
             ("call +1 415 555 0134 today", "call [PHONE] today", "phone"),
             ("call (415) 555-0134", "call [PHONE]", "phone"),
+            ("call 0044 20 7946 0958 now", "call [PHONE] now", "phone"),
+            ("call 010-12345678", "call [PHONE]", "phone"),
+            ("call 4155550134", "call [NUMBER]", "long_number"),
+            (
+                "see github.com/org/private-repo/pull/12 now",
+                "see [URL:github.com] now",
+                "url_bare",
+            ),
+            (
+                "visit www.Example.com/reset?code=abc123 now",
+                "visit [URL:www.example.com] now",
+                "url_bare",
+            ),
+            ("stripe sk_live_abcdefghijklmnop", "stripe [TOKEN]", "prefixed_token"),
+            ("stripe rk_test_abcdefghijklmnop", "stripe [TOKEN]", "prefixed_token"),
+            ("gl glpat-abcdefghij0123456789", "gl [TOKEN]", "prefixed_token"),
+            ("hf hf_abcdefghijklmnopqrstuvwx", "hf [TOKEN]", "prefixed_token"),
+            (
+                "Authorization: Bearer abc123def456ghi",
+                "Authorization: Bearer [REDACTED]",
+                "credential",
+            ),
+            ("login password=hunter2!", "login password=[REDACTED]", "credential"),
+            ("export GITHUB_TOKEN=abcd1234", "export GITHUB_TOKEN=[REDACTED]", "credential"),
+            ("build v1735833600 done", "build v[NUMBER] done", "long_number"),
+            (
+                r#"{"api_key": "abcd1234"}"#,
+                r#"{"api_key": "[REDACTED]"}"#,
+                "credential",
+            ),
+            ("key Zk39QpLm27XcVb81NnRt5WqY", "key [KEY]", "opaque_key"),
+            ("id 94a8bc38-b6e4-49a7-8dae-c1cf487ec671", "id [KEY]", "opaque_key"),
         ];
-        for (input, expected, category) in cases {
+        for &(input, expected, category) in cases {
             let (out, counts) = redact(input);
             assert_eq!(out, expected, "input category {category}");
             assert_eq!(counts.get(category), Some(&1), "{category}: {counts:?}");
@@ -905,10 +1069,14 @@ mod tests {
         for input in [
             "@Infra check deploy status for PR #230 at 10:30",
             "commit 8fe9ac8 and issue #HorsieDev/267",
-            "dates 2027-01-02, ids 94a8bc38-b6e4-49a7-8dae-c1cf487ec671",
+            "dates 2027-01-02 at 10:30:59",
             "path crates/server/src/comms_router.rs line 1024",
             "task-runner and desk-lamp",
             "email foo@Infra without a TLD",
+            "migration comms_feed_items_backfill_v1 ran",
+            "the token expired, rotate the password",
+            "see README.md and Cargo.toml",
+            "merged PR 231 with 1178 insertions",
         ] {
             let (out, counts) = redact(input);
             assert_eq!(out, input);
@@ -1003,6 +1171,12 @@ mod tests {
         let mut compaction = feed_item("a8", mins(5), infra_ref, "12 older messages compacted");
         compaction.source_kind = "compaction".into();
         store.insert_comms_feed_item(&compaction).unwrap();
+        // A worker-session mirror: its alias carries the session title (user free text).
+        let mut session = feed_item("a9", mins(4), infra_ref, "run the migration");
+        session.source_kind = "user_to_session".into();
+        session.recipient_alias = "@Infra · Reset login for jane@corp.com".into();
+        session.recipient_session_title = Some("Reset login for jane@corp.com".into());
+        store.insert_comms_feed_item(&session).unwrap();
 
         store.delete_space(&gone.id).unwrap();
 
@@ -1029,14 +1203,27 @@ mod tests {
         // Read through the read-only store, as the tool does.
         let ro = SessionStore::open_read_only(&dir).unwrap();
         assert!(ro.insert_comms_feed_item(&feed_item("w", now, infra_ref, "x")).is_err());
-        let dump = build_dump(&ro).unwrap();
+        let dump = ro.with_read_snapshot(|| build_dump(&ro)).unwrap().unwrap();
+        assert!(store.with_read_snapshot(|| ()).is_err(), "writable stores refuse snapshots");
 
         let row = dump.dataset.iter().find(|r| r["id"] == "zz").expect("zz row");
         assert_eq!(row["message"], "is prod deployed?");
         assert_eq!(row["true_targets"], json!(["Infra"]));
         assert_eq!(row["multi"], false);
         assert_eq!(row["history"].as_array().unwrap().len(), 8);
-        assert_eq!(row["prompt"].as_str().unwrap(), expected);
+        // Identical to the live router's prompt except the session title's email is masked.
+        assert!(expected.contains("jane@corp.com"));
+        assert_eq!(
+            row["prompt"].as_str().unwrap(),
+            expected.replace("jane@corp.com", "[EMAIL]")
+        );
+        let history = &row["history"];
+        assert_eq!(history[7]["recipient"], "@Infra · Reset login for [EMAIL]");
+        for rows in [&dump.dataset, &dump.auto_routed, &dump.all_messages] {
+            let text = serde_json::to_string(rows).unwrap();
+            assert!(!text.contains("jane@corp.com"), "session title email leaked");
+        }
+        assert!(dump.feed_redactions.get("email").is_some_and(|n| *n >= 1));
 
         let all_row = dump.dataset.iter().find(|r| r["id"] == "a7").expect("@all row");
         assert_eq!(all_row["true_targets"], json!(["Infra", "Web Team"]));
@@ -1051,7 +1238,7 @@ mod tests {
         assert_eq!(dump.dataset_stats.skipped.get("target_space_deleted"), Some(&1));
 
         // all_messages: every message row, compaction excluded.
-        assert_eq!(dump.all_messages.len(), 8);
+        assert_eq!(dump.all_messages.len(), 9);
         assert_eq!(dump.excluded_source_kinds.get("compaction"), Some(&1));
         let by_id = |id: &str| dump.all_messages.iter().find(|r| r["id"] == id).unwrap().clone();
         assert_eq!(by_id("a2")["direction"], "space_to_user");
@@ -1069,6 +1256,9 @@ mod tests {
         assert_eq!(by_id("zz")["message"], "is prod deployed?");
         assert_eq!(by_id("zz")["attachment_filenames"], json!(["log.txt"]));
         assert_eq!(by_id("zz")["thread_id"], Value::Null);
+        assert_eq!(by_id("a9")["direction"], "user_to_space");
+        assert_eq!(by_id("a9")["routed_by"], Value::Null);
+        assert_eq!(by_id("a9")["recipients"], json!(["Infra"]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
