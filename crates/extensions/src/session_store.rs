@@ -776,6 +776,8 @@ pub struct SessionStore {
     metrics: RwLock<Option<Arc<dyn MetricsStore>>>,
     /// Reports the ids of sessions with a turn running right now (in-memory, set by the server).
     running_sessions: RwLock<Option<RunningSessionsProbe>>,
+    /// Opened with [`SessionStore::open_read_only`].
+    read_only: bool,
 }
 
 /// Returns the ids of the sessions whose turn is running right now.
@@ -1707,6 +1709,7 @@ impl SessionStore {
             workspaces_dir: data_dir.join("workspaces"),
             metrics: RwLock::new(None),
             running_sessions: RwLock::new(None),
+            read_only: false,
         });
 
         store.migrate_agent_profiles_v1()?;
@@ -1731,6 +1734,64 @@ impl SessionStore {
         store.migrate_comms_feed_items_routed_by_v1()?;
 
         Ok(store)
+    }
+
+    /// Opens an existing data dir's database strictly read-only, for offline dev tools.
+    ///
+    /// Unlike [`SessionStore::open`], this creates no directories, runs no schema setup or
+    /// migrations, and the connection is opened `SQLITE_OPEN_READ_ONLY` with `query_only`, so
+    /// any write attempt fails. Only read methods are meaningful on the returned store.
+    ///
+    /// The database file itself is never modified, but if the app isn't running SQLite may
+    /// leave empty `-wal`/`-shm` sidecar files next to it (the app reuses them on next start).
+    pub fn open_read_only(data_dir: impl AsRef<Path>) -> Result<Arc<Self>> {
+        use rusqlite::OpenFlags;
+        let data_dir = data_dir.as_ref();
+        let db_path = horsie_core::resolve_db_path(data_dir);
+        if !db_path.is_file() {
+            return Err(AgentError::Storage(format!(
+                "no database at {}",
+                db_path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to open sqlite db read-only: {e}")))?;
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
+            .map_err(|e| AgentError::Storage(format!("failed to configure sqlite pragmas: {e}")))?;
+        Ok(Arc::new(Self {
+            db: Mutex::new(conn),
+            data_dir: data_dir.to_path_buf(),
+            sessions_dir: data_dir.join("sessions"),
+            bots_dir: data_dir.join("bots"),
+            spaces_dir: data_dir.join("spaces"),
+            workspaces_dir: data_dir.join("workspaces"),
+            metrics: RwLock::new(None),
+            running_sessions: RwLock::new(None),
+            read_only: true,
+        }))
+    }
+
+    /// Runs `f` inside one deferred read transaction, so every read it makes through this
+    /// store sees the same snapshot even while the app keeps writing. Only for stores from
+    /// [`SessionStore::open_read_only`] (a writable store could fold unrelated writes into the
+    /// transaction), and `f` must not start its own transaction.
+    pub fn with_read_snapshot<T>(&self, f: impl FnOnce() -> T) -> Result<T> {
+        if !self.read_only {
+            return Err(AgentError::Storage(
+                "read snapshots are only available on read-only stores".to_string(),
+            ));
+        }
+        self.lock_db()
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(|e| AgentError::Storage(format!("failed to begin read snapshot: {e}")))?;
+        let out = f();
+        self.lock_db()
+            .execute_batch("COMMIT")
+            .map_err(|e| AgentError::Storage(format!("failed to end read snapshot: {e}")))?;
+        Ok(out)
     }
 
     /// Deterministic `agent_profiles.id` for a space.

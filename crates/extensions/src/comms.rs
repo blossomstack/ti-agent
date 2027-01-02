@@ -984,6 +984,13 @@ pub(crate) fn insert_comms_feed_item_with_recipient_spaces_in_tx(
     Ok(())
 }
 
+/// Columns read by [`row_to_comms_feed_item`], in index order.
+const COMMS_FEED_ITEM_COLUMNS: &str = "id, source_kind, created_at, sender_type, sender_name, \
+    sender_icon, sender_space_id, sender_space_name, recipient_alias, recipient_space_id, \
+    recipient_space_name, recipient_session_id, recipient_session_title, subject, body, kind, \
+    thread_id, hop_count, attachments_json, routed_by";
+const COMMS_FEED_ITEM_COLUMN_COUNT: usize = 20;
+
 fn row_to_comms_feed_item(row: &Row<'_>) -> rusqlite::Result<CommsFeedItemRecord> {
     let attachments_json: String = row.get(18)?;
     let attachments: Vec<CommsAttachmentRecord> =
@@ -1412,10 +1419,7 @@ impl SessionStore {
             format!("WHERE {}", clauses.join(" AND "))
         };
         let sql = format!(
-            "SELECT id, source_kind, created_at, sender_type, sender_name, sender_icon,
-                    sender_space_id, sender_space_name, recipient_alias, recipient_space_id,
-                    recipient_space_name, recipient_session_id, recipient_session_title,
-                    subject, body, kind, thread_id, hop_count, attachments_json, routed_by
+            "SELECT {COMMS_FEED_ITEM_COLUMNS}
              FROM comms_feed_items
              {where_sql}
              ORDER BY created_at DESC, id DESC
@@ -1441,6 +1445,32 @@ impl SessionStore {
             })?);
         }
         Ok(out)
+    }
+
+    /// Returns every `comms_feed_items` row oldest-first (`created_at ASC, id ASC`, the exact
+    /// reverse of [`Self::list_comms_feed`]) with its raw `recipient_space_ids` JSON (set on
+    /// grouped multi-target / `@all` sends). For offline dev tooling; unbounded.
+    pub fn list_all_comms_feed_items_with_recipient_spaces(
+        &self,
+    ) -> Result<Vec<(CommsFeedItemRecord, Option<String>)>> {
+        let conn = self.lock_db();
+        let sql = format!(
+            "SELECT {COMMS_FEED_ITEM_COLUMNS}, recipient_space_ids
+             FROM comms_feed_items
+             ORDER BY created_at ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| {
+            AgentError::Storage(format!("failed to prepare comms_feed_items query: {e}"))
+        })?;
+        let rows = stmt
+            .query_map([], |row| {
+                let item = row_to_comms_feed_item(row)?;
+                let ids_json: Option<String> = row.get(COMMS_FEED_ITEM_COLUMN_COUNT)?;
+                Ok((item, ids_json))
+            })
+            .map_err(|e| AgentError::Storage(format!("failed to query comms_feed_items: {e}")))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| AgentError::Storage(format!("failed to read comms_feed_item row: {e}")))
     }
 
     /// Resolves an inline base64 attachment (`ContentBlock::Image` or `ContentBlock::File`)
