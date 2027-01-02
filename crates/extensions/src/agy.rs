@@ -71,9 +71,22 @@ pub const ACP_IDLE_HANG_TIMEOUT_ENV: &str = "HORSIE_ACP_IDLE_HANG_TIMEOUT_SECS";
 pub const ACP_IDLE_HANG_ERROR_MARKER: &str = "ACP turn idle-hang watchdog";
 /// Internal JSON-RPC error code used when a turn is aborted by the ACP idle-hang watchdog.
 const RPC_IDLE_HANG_TIMEOUT: i64 = -32099;
+/// Internal JSON-RPC error code used when `agy` reports a pre-invocation context-summarization
+/// failure as a synthetic `agent_message_chunk` + `end_turn` instead of a JSON-RPC error.
+const RPC_CONTEXT_SUMMARIZATION_NO_CHAT_MODEL: i64 = -32098;
 /// Maximum size of prior Ti session history handed off when starting a fresh agy conversation
 /// (e.g. after switching a session or bot from Claude Code / Native / Pi to Antigravity).
 const MAX_HANDOFF_HISTORY_BYTES: usize = 24 * 1024;
+/// Target combined ceiling for `systemPrompt.append` (`system_prompt` + `<prior_conversation_history>`)
+/// on turn 1 of a fresh `agy` conversation so large bot prompts don't trip `agy`'s synchronous
+/// context-summarization hook before any generator metadata exists.
+const MAX_FRESH_SYSTEM_PROMPT_COMBINED_BYTES: usize = 32 * 1024;
+/// Minimum handoff budget retained on initial fresh open when `system_prompt` is large, before
+/// progressive recovery trimming drops it further.
+const MIN_HANDOFF_HISTORY_BYTES: usize = 4 * 1024;
+/// Trimmed handoff budget used on the first recovery retry after a fresh session hits a
+/// pre-invocation context-summarization error.
+const FALLBACK_TRIMMED_HANDOFF_BYTES: usize = 4 * 1024;
 
 /// Returns `true` when an error message came from the ACP idle-hang watchdog.
 pub fn is_acp_idle_hang_message(msg: &str) -> bool {
@@ -304,6 +317,33 @@ enum PromptEnd {
         idle_duration: Duration,
         worker_pid: Option<u32>,
     },
+}
+
+/// How the active `agy` conversation for the current turn was opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    /// Reused a kept-alive process or reattached via `session/resume` / `session/load`.
+    Existing,
+    /// Started a fresh `agy` conversation via `session/new` with the given applied handoff budget
+    /// (`0` when no `<prior_conversation_history>` block was injected).
+    Fresh { handoff_budget: usize },
+}
+
+/// Policy controlling how `open_session` opens or reattaches an `agy` conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionOpenPolicy {
+    /// Normal flow: try `session/resume` -> `session/load` -> `session/new` with initial budget.
+    Normal,
+    /// Skip `session/resume`/`session/load` and open a fresh `session/new`.
+    /// `handoff_budget: None` computes the initial budget from the full prepared `system_prompt`;
+    /// `Some(n)` enforces an explicit byte budget (`0` omits the handoff block).
+    ForceFresh { handoff_budget: Option<usize> },
+}
+
+struct PromptDriveError {
+    err: RpcError,
+    failed_messages: Vec<Message>,
+    prior_history_len: usize,
 }
 
 /// Identity key for reusing a kept-alive `agy acp` process across turns.
@@ -681,7 +721,7 @@ impl AgyRuntime {
         session_id: &str,
         agy_session: &str,
         cancel: &CancellationToken,
-    ) -> Option<oneshot::Receiver<RpcResult>> {
+    ) -> Option<(oneshot::Receiver<RpcResult>, Vec<Message>, usize)> {
         if cancel.is_cancelled() || self.is_waiting_for_input(session_id) {
             return None;
         }
@@ -696,18 +736,19 @@ impl AgyRuntime {
             self.append_and_persist_message(session_id, history, msg)
                 .await;
         }
+        let prior_len = history.len();
         for m in &steered {
             self.append_and_persist_message(session_id, history, m.clone())
                 .await;
         }
         let prompt = prompt_blocks(&steered);
-        Some(
-            conn.send_request(
+        let rx = conn
+            .send_request(
                 "session/prompt",
                 json!({"sessionId": agy_session, "prompt": prompt}),
             )
-            .await,
-        )
+            .await;
+        Some((rx, steered, prior_len))
     }
 
     async fn emit(&self, event: AgentEvent) {
@@ -964,15 +1005,19 @@ impl AgyRuntime {
         system_prompt: Option<&str>,
         prior_history: &[Message],
         additional_dirs: Vec<String>,
+        policy: SessionOpenPolicy,
         cancel: &CancellationToken,
-    ) -> std::result::Result<String, RpcError> {
-        let existing = self
-            .store
-            .get_session(session_id)
-            .ok()
-            .flatten()
-            .and_then(|s| s.external_session_id)
-            .filter(|s| !s.trim().is_empty());
+    ) -> std::result::Result<(String, OpenMode), RpcError> {
+        let existing = match policy {
+            SessionOpenPolicy::Normal => self
+                .store
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.external_session_id)
+                .filter(|s| !s.trim().is_empty()),
+            SessionOpenPolicy::ForceFresh { .. } => None,
+        };
 
         if let Some(sp) = system_prompt.filter(|s| !s.trim().is_empty()) {
             meta["antigravity"]["systemPrompt"] = json!({"append": sp});
@@ -987,7 +1032,7 @@ impl AgyRuntime {
             let mut resume = base_params.clone();
             resume["sessionId"] = json!(ext_id);
             match with_timeout(conn.request("session/resume", resume), cancel).await {
-                Ok(_) => return Ok(ext_id),
+                Ok(_) => return Ok((ext_id, OpenMode::Existing)),
                 Err(err) if is_recoverable_resume_error(&err) => {
                     tracing::warn!(
                         session_id,
@@ -998,7 +1043,7 @@ impl AgyRuntime {
                     let mut load = base_params.clone();
                     load["sessionId"] = json!(ext_id);
                     match load_session_draining_replay(conn, inbound, load, cancel).await {
-                        Ok(_) => return Ok(ext_id),
+                        Ok(_) => return Ok((ext_id, OpenMode::Existing)),
                         Err(load_err) if is_recoverable_resume_error(&load_err) => {
                             tracing::warn!(
                                 session_id,
@@ -1015,16 +1060,30 @@ impl AgyRuntime {
         }
 
         // Fresh agy conversation: if this Ti session already has prior turns (e.g. switched
-        // from Claude Code / Native / Pi, or recovered from a missing agy session), hand off
-        // recent conversation context so switching runtimes is seamless.
-        if let Some(handoff) = format_prior_history_handoff(prior_history) {
+        // from Claude Code / Native / Pi, or recovered from a missing/wedged agy session), hand off
+        // recent conversation context within a budget that accounts for `system_prompt` size.
+        let requested_budget = match policy {
+            SessionOpenPolicy::Normal
+            | SessionOpenPolicy::ForceFresh {
+                handoff_budget: None,
+            } => initial_handoff_budget_bytes(system_prompt.map_or(0, str::len)),
+            SessionOpenPolicy::ForceFresh {
+                handoff_budget: Some(budget),
+            } => budget,
+        };
+        let applied_budget = if let Some(handoff) =
+            format_prior_history_handoff_with_budget(prior_history, requested_budget)
+        {
             let combined = match system_prompt.filter(|s| !s.trim().is_empty()) {
                 Some(sp) => format!("{sp}\n\n{handoff}"),
                 None => handoff,
             };
             meta["antigravity"]["systemPrompt"] = json!({"append": combined});
             base_params["_meta"] = meta;
-        }
+            requested_budget
+        } else {
+            0
+        };
 
         let res = with_timeout(conn.request("session/new", base_params), cancel).await?;
         let ext_id = res
@@ -1036,7 +1095,7 @@ impl AgyRuntime {
             })?
             .to_string();
         let _ = self.store.set_session_external_id(session_id, Some(&ext_id));
-        Ok(ext_id)
+        Ok((ext_id, OpenMode::Fresh { handoff_budget: applied_budget }))
     }
 
     /// Sends one `session/prompt` and pumps updates, permission requests, and mid-turn steered
@@ -1051,6 +1110,8 @@ impl AgyRuntime {
         config: &AgentRunConfig,
         agy_session: &str,
         prompt: Vec<Value>,
+        current_messages: &mut Vec<Message>,
+        prompt_prior_history_len: &mut usize,
         cancel: &CancellationToken,
         force_kill: &CancellationToken,
         worker_pid: Option<u32>,
@@ -1133,13 +1194,15 @@ impl AgyRuntime {
                                 self.apply_outputs(session_id, history, outputs).await;
                                 if tool_finished
                                     && cancel_deadline.is_none()
-                                    && let Some(next_rx) = self
+                                    && let Some((next_rx, steered, prior_len)) = self
                                         .try_steer(conn, acc, history, session_id, agy_session, cancel)
                                         .await
                                 {
                                     // Drop superseded receiver; agy immediately resolves the prior
                                     // prompt with `end_turn` on handoff and continues under next_rx.
                                     response = next_rx;
+                                    *current_messages = steered;
+                                    *prompt_prior_history_len = prior_len;
                                     last_activity_at = tokio::time::Instant::now();
                                 }
                             }
@@ -1156,11 +1219,13 @@ impl AgyRuntime {
                     }
                 }
                 _ = steer_notify.notified(), if cancel_deadline.is_none() => {
-                    if let Some(next_rx) = self
+                    if let Some((next_rx, steered, prior_len)) = self
                         .try_steer(conn, acc, history, session_id, agy_session, cancel)
                         .await
                     {
                         response = next_rx;
+                        *current_messages = steered;
+                        *prompt_prior_history_len = prior_len;
                         last_activity_at = tokio::time::Instant::now();
                     }
                 }
@@ -1308,11 +1373,101 @@ async fn load_session_draining_replay(
     }
 }
 
+/// True when an error string describes `agy`'s pre-invocation context-summarization crash
+/// (`context summarization: sync trigger: last generator metadata has no chat model`).
+pub fn is_context_summarization_no_chat_model_text(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("context summarization")
+        && (lower.contains("last generator metadata has no chat model")
+            || lower.contains("sync trigger"))
+}
+
+/// True when an [`RpcError`] represents `agy`'s pre-invocation context-summarization failure.
+pub fn is_context_summarization_error(err: &RpcError) -> bool {
+    err.code == RPC_CONTEXT_SUMMARIZATION_NO_CHAT_MODEL
+        || is_context_summarization_no_chat_model_text(&err.message)
+}
+
+/// Detects when `agy acp` reports its pre-invocation context-summarization failure as a synthetic
+/// `agent_message_chunk` + `end_turn` (with no `usage` and no tool calls) rather than a JSON-RPC
+/// error. Requires `usage.is_none()`, text-only blocks, and the `agent executor error:` prefix so
+/// normal assistant prose discussing the error is never misclassified.
+fn synthetic_agy_context_summarization_error(msg: &Message) -> Option<String> {
+    if msg.usage.is_some() || msg.content.is_empty() {
+        return None;
+    }
+    let mut text = String::new();
+    for block in &msg.content {
+        match block {
+            horsie_core::ContentBlock::Text { text: t } => text.push_str(t),
+            _ => return None,
+        }
+    }
+    let trimmed = text.trim();
+    let stripped = trimmed
+        .strip_prefix('⚠')
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let lower = stripped.to_ascii_lowercase();
+    if lower.starts_with("agent executor error:")
+        && is_context_summarization_no_chat_model_text(stripped)
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Computes the `<prior_conversation_history>` byte budget for a fresh `agy` conversation,
+/// accounting for the size of the base `system_prompt`.
+pub fn initial_handoff_budget_bytes(system_prompt_bytes: usize) -> usize {
+    MAX_FRESH_SYSTEM_PROMPT_COMBINED_BYTES
+        .saturating_sub(system_prompt_bytes)
+        .clamp(MIN_HANDOFF_HISTORY_BYTES, MAX_HANDOFF_HISTORY_BYTES)
+}
+
+/// Computes the next [`SessionOpenPolicy`] to try after a turn hits `agy`'s pre-invocation
+/// context-summarization error, or `None` when recovery is exhausted.
+fn next_recovery_policy(open_mode: OpenMode) -> Option<SessionOpenPolicy> {
+    match open_mode {
+        OpenMode::Existing => Some(SessionOpenPolicy::ForceFresh {
+            handoff_budget: None,
+        }),
+        OpenMode::Fresh { handoff_budget } => {
+            if handoff_budget == 0 {
+                None
+            } else if handoff_budget > FALLBACK_TRIMMED_HANDOFF_BYTES {
+                Some(SessionOpenPolicy::ForceFresh {
+                    handoff_budget: Some(FALLBACK_TRIMMED_HANDOFF_BYTES),
+                })
+            } else {
+                Some(SessionOpenPolicy::ForceFresh {
+                    handoff_budget: Some(0),
+                })
+            }
+        }
+    }
+}
+
 /// Formats prior Ti session messages into a bounded handoff block when starting a fresh agy
 /// conversation for an existing session (e.g. after switching from Claude Code or Native).
 pub fn format_prior_history_handoff(prior_history: &[Message]) -> Option<String> {
+    format_prior_history_handoff_with_budget(prior_history, MAX_HANDOFF_HISTORY_BYTES)
+}
+
+/// Formats prior Ti session messages into a handoff block bounded to `max_bytes`.
+/// Returns `None` when `max_bytes == 0` or `prior_history` contains no renderable content.
+pub fn format_prior_history_handoff_with_budget(
+    prior_history: &[Message],
+    max_bytes: usize,
+) -> Option<String> {
     use horsie_core::{ContentBlock, Role};
 
+    if max_bytes == 0 {
+        return None;
+    }
+
+    let per_entry_clip = 3000usize.min(max_bytes);
     let mut entries: Vec<String> = Vec::new();
     for msg in prior_history {
         let mut parts: Vec<String> = Vec::new();
@@ -1383,7 +1538,7 @@ pub fn format_prior_history_handoff(prior_history: &[Message]) -> Option<String>
             Role::System => "System",
         };
         let body = parts.join("\n");
-        let clipped = truncate_utf8(&body, 3000);
+        let clipped = truncate_utf8(&body, per_entry_clip);
         let ellipsis = if clipped.len() < body.len() { "…" } else { "" };
         entries.push(format!("[{role}]: {clipped}{ellipsis}"));
     }
@@ -1398,7 +1553,7 @@ pub fn format_prior_history_handoff(prior_history: &[Message]) -> Option<String>
     let mut truncated = false;
     for entry in entries.iter().rev() {
         let needed = entry.len() + 2;
-        if total_bytes + needed > MAX_HANDOFF_HISTORY_BYTES && !kept.is_empty() {
+        if total_bytes + needed > max_bytes && !kept.is_empty() {
             truncated = true;
             break;
         }
@@ -1588,206 +1743,256 @@ impl AgentRuntime for AgyRuntime {
                 b => b.to_string(),
             });
 
-        let reused = match self.take_kept_alive(&session_id).await {
-            Some(mut proc) => {
-                let desired_key = self
-                    .store
-                    .get_session(&session_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.external_session_id)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|external_session_id| KeepAliveKey {
-                        external_session_id,
-                        binary: binary.clone(),
-                        working_dir: config.working_dir.clone(),
-                    });
-                if proc.is_alive() && desired_key.as_ref() == Some(&proc.key) {
-                    while proc.inbound.try_recv().is_ok() {}
-                    if let Ok(mut tail) = proc.stderr_tail.lock() {
-                        tail.clear();
-                    }
-                    if let Some(bridge) = &proc.bridge {
-                        bridge.set_turn_with_history(
-                            config,
-                            &turn_cancel,
-                            &history[..prior_history_len],
-                        );
-                    }
-                    match self
-                        .configure_session(
-                            &proc.conn,
-                            &proc.key.external_session_id,
-                            config,
-                            &ext_cfg,
-                            &turn_cancel,
-                        )
-                        .await
-                    {
-                        Ok(()) => {
+        struct CachedBootInputs {
+            boot_spec: BootSpec,
+            mcp_scope_id: Option<String>,
+            scoped_mcp: Vec<DiscoveredMcpServer>,
+            bridge_tools: Vec<Arc<dyn Tool>>,
+        }
+        let mut cached_boot: Option<CachedBootInputs> = None;
+        let mut next_policy: Option<SessionOpenPolicy> = None;
+        let mut active_messages = user_messages;
+        let mut active_prior_history_len = prior_history_len;
+
+        loop {
+            let reused = if next_policy.is_none() {
+                match self.take_kept_alive(&session_id).await {
+                    Some(mut proc) => {
+                        let desired_key = self
+                            .store
+                            .get_session(&session_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|s| s.external_session_id)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|external_session_id| KeepAliveKey {
+                                external_session_id,
+                                binary: binary.clone(),
+                                working_dir: config.working_dir.clone(),
+                            });
+                        if proc.is_alive() && desired_key.as_ref() == Some(&proc.key) {
+                            while proc.inbound.try_recv().is_ok() {}
+                            if let Ok(mut tail) = proc.stderr_tail.lock() {
+                                tail.clear();
+                            }
+                            if let Some(bridge) = &proc.bridge {
+                                bridge.set_turn_with_history(
+                                    config,
+                                    &turn_cancel,
+                                    &history[..active_prior_history_len],
+                                );
+                            }
+                            match self
+                                .configure_session(
+                                    &proc.conn,
+                                    &proc.key.external_session_id,
+                                    config,
+                                    &ext_cfg,
+                                    &turn_cancel,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    tracing::debug!(
+                                        session_id = %session_id,
+                                        pid = proc.child.id(),
+                                        agy_session = %proc.key.external_session_id,
+                                        "reusing kept-alive agy acp process"
+                                    );
+                                    Some((proc, OpenMode::Existing))
+                                }
+                                Err(err)
+                                    if !turn_cancel.is_cancelled()
+                                        && is_connection_closed_error(&err) =>
+                                {
+                                    tracing::info!(
+                                        session_id = %session_id,
+                                        error = %err,
+                                        "kept-alive agy acp closed before turn; respawning with session/resume"
+                                    );
+                                    let _ = proc.kill().await;
+                                    None
+                                }
+                                Err(_) if turn_cancel.is_cancelled() => {
+                                    let _ = proc.kill().await;
+                                    return self.finish_interrupted(&session_id).await;
+                                }
+                                Err(err) => {
+                                    let stderr_tail = proc.kill().await;
+                                    return self
+                                        .fail_turn(&session_id, format_rpc_error(&err, &stderr_tail))
+                                        .await;
+                                }
+                            }
+                        } else {
                             tracing::debug!(
                                 session_id = %session_id,
-                                pid = proc.child.id(),
-                                agy_session = %proc.key.external_session_id,
-                                "reusing kept-alive agy acp process"
-                            );
-                            Some(proc)
-                        }
-                        Err(err)
-                            if !turn_cancel.is_cancelled() && is_connection_closed_error(&err) =>
-                        {
-                            tracing::info!(
-                                session_id = %session_id,
-                                error = %err,
-                                "kept-alive agy acp closed before turn; respawning with session/resume"
+                                alive = proc.is_alive(),
+                                "discarding kept-alive agy acp process (stale or exited)"
                             );
                             let _ = proc.kill().await;
                             None
                         }
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            let (mut proc, open_mode) = match reused {
+                Some(p) => p,
+                None => {
+                    if cached_boot.is_none() {
+                        // Run all Ti `before_model_request` hooks: injects AGENT.md, bot agent.md,
+                        // space/bot memories, skills, subagents, custom plugin guidance, and collects
+                        // Ti bridge tools.
+                        let prepared = match prepare_bridge_context(
+                            &self.extensions,
+                            &session_id,
+                            config.system_prompt.clone(),
+                            config.allowed_tools.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(prepared) => prepared,
+                            Err(_) if turn_cancel.is_cancelled() => {
+                                return self.finish_interrupted(&session_id).await;
+                            }
+                            Err(err) => return self.fail_turn(&session_id, err.to_string()).await,
+                        };
+                        let extra_args: Vec<String> = ext_cfg
+                            .extra_args
+                            .iter()
+                            .map(|a| a.trim())
+                            .filter(|a| !a.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        let (mcp_scope_id, scoped_mcp) =
+                            self.collect_scoped_mcp_servers(&session_id);
+                        let additional_dirs: Vec<String> = self
+                            .additional_dirs(&session_id)
+                            .into_iter()
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .collect();
+                        cached_boot = Some(CachedBootInputs {
+                            boot_spec: BootSpec {
+                                binary: binary.clone(),
+                                extra_args,
+                                working_dir: config.working_dir.clone(),
+                                system_prompt: prepared.system_prompt,
+                                additional_dirs,
+                            },
+                            mcp_scope_id,
+                            scoped_mcp,
+                            bridge_tools: prepared.bridge_tools,
+                        });
+                    }
+                    let boot_inputs = cached_boot.as_ref().expect("cached_boot initialized");
+                    let prior_snapshot = history[..active_prior_history_len].to_vec();
+                    let policy = next_policy.unwrap_or(SessionOpenPolicy::Normal);
+                    match self
+                        .boot_process_with_auth_retry(
+                            config,
+                            &ext_cfg,
+                            &boot_inputs.boot_spec,
+                            boot_inputs.mcp_scope_id.as_deref(),
+                            &boot_inputs.scoped_mcp,
+                            &boot_inputs.bridge_tools,
+                            history,
+                            &prior_snapshot,
+                            policy,
+                            &turn_cancel,
+                        )
+                        .await
+                    {
+                        Ok(p) => p,
                         Err(_) if turn_cancel.is_cancelled() => {
-                            let _ = proc.kill().await;
                             return self.finish_interrupted(&session_id).await;
                         }
-                        Err(err) => {
-                            let stderr_tail = proc.kill().await;
+                        Err(BootError::Spawn(msg)) => {
+                            return self.fail_turn(&session_id, msg).await;
+                        }
+                        Err(BootError::Rpc { err, stderr_tail }) => {
                             return self
                                 .fail_turn(&session_id, format_rpc_error(&err, &stderr_tail))
                                 .await;
                         }
                     }
-                } else {
-                    tracing::debug!(
-                        session_id = %session_id,
-                        alive = proc.is_alive(),
-                        "discarding kept-alive agy acp process (stale or exited)"
-                    );
-                    let _ = proc.kill().await;
-                    None
                 }
-            }
-            None => None,
-        };
+            };
 
-        let mut proc = match reused {
-            Some(p) => p,
-            None => {
-                // Run all Ti `before_model_request` hooks: injects AGENT.md, bot agent.md,
-                // space/bot memories, skills, subagents, custom plugin guidance, and collects
-                // Ti bridge tools.
-                let prepared = match prepare_bridge_context(
-                    &self.extensions,
-                    &session_id,
-                    config.system_prompt.clone(),
-                    config.allowed_tools.as_deref(),
+            let worker_pid = proc.child.id();
+            if let Ok(mut guard) = self.active_workers.lock()
+                && let Some(worker) = guard.get_mut(&session_id)
+            {
+                worker.pid = worker_pid;
+            }
+            if turn_cancel.is_cancelled() || force_kill.is_cancelled() {
+                let _ = proc.kill().await;
+                return self.finish_interrupted(&session_id).await;
+            }
+
+            let agy_session_id = proc.key.external_session_id.clone();
+            let outcome = self
+                .drive_prompts(
+                    &proc.conn,
+                    &mut proc.inbound,
+                    history,
+                    config,
+                    &agy_session_id,
+                    active_messages,
+                    active_prior_history_len,
+                    &turn_cancel,
+                    &force_kill,
+                    worker_pid,
                 )
-                .await
-                {
-                    Ok(prepared) => prepared,
-                    Err(_) if turn_cancel.is_cancelled() => {
-                        return self.finish_interrupted(&session_id).await;
-                    }
-                    Err(err) => return self.fail_turn(&session_id, err.to_string()).await,
-                };
-                let extra_args: Vec<String> = ext_cfg
-                    .extra_args
-                    .iter()
-                    .map(|a| a.trim())
-                    .filter(|a| !a.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                let (mcp_scope_id, scoped_mcp) = self.collect_scoped_mcp_servers(&session_id);
-                let additional_dirs: Vec<String> = self
-                    .additional_dirs(&session_id)
-                    .into_iter()
-                    .map(|d| d.to_string_lossy().into_owned())
-                    .collect();
-                let boot_spec = BootSpec {
-                    binary: binary.clone(),
-                    extra_args,
-                    working_dir: config.working_dir.clone(),
-                    system_prompt: prepared.system_prompt,
-                    additional_dirs,
-                };
-                let prior_snapshot = history[..prior_history_len].to_vec();
-                match self
-                    .boot_process_with_auth_retry(
-                        config,
-                        &ext_cfg,
-                        &boot_spec,
-                        mcp_scope_id.as_deref(),
-                        &scoped_mcp,
-                        &prepared.bridge_tools,
-                        history,
-                        &prior_snapshot,
-                        &turn_cancel,
-                    )
-                    .await
-                {
-                    Ok(p) => p,
-                    Err(_) if turn_cancel.is_cancelled() => {
-                        return self.finish_interrupted(&session_id).await;
-                    }
-                    Err(BootError::Spawn(msg)) => {
-                        return self.fail_turn(&session_id, msg).await;
-                    }
-                    Err(BootError::Rpc { err, stderr_tail }) => {
-                        return self
-                            .fail_turn(&session_id, format_rpc_error(&err, &stderr_tail))
-                            .await;
-                    }
-                }
-            }
-        };
-
-        let worker_pid = proc.child.id();
-        if let Ok(mut guard) = self.active_workers.lock()
-            && let Some(worker) = guard.get_mut(&session_id)
-        {
-            worker.pid = worker_pid;
-        }
-        if turn_cancel.is_cancelled() || force_kill.is_cancelled() {
-            let _ = proc.kill().await;
-            return self.finish_interrupted(&session_id).await;
-        }
-
-        let agy_session_id = proc.key.external_session_id.clone();
-        let outcome = self
-            .drive_prompts(
-                &proc.conn,
-                &mut proc.inbound,
-                history,
-                config,
-                &agy_session_id,
-                user_messages,
-                &turn_cancel,
-                &force_kill,
-                worker_pid,
-            )
-            .await;
-
-        match outcome {
-            Ok(stop) if stop == StopReason::Interrupted => {
-                let _ = proc.kill().await;
-                self.finish_interrupted(&session_id).await
-            }
-            Err(_) if turn_cancel.is_cancelled() => {
-                let _ = proc.kill().await;
-                self.finish_interrupted(&session_id).await
-            }
-            Ok(stop) => {
-                self.park_kept_alive(&session_id, proc, config, &turn_cancel)
-                    .await;
-                self.emit(AgentEvent::TurnEnd {
-                    session_id,
-                    stop_reason: stop.clone(),
-                })
                 .await;
-                Ok(stop)
-            }
-            Err(err) => {
-                let stderr_tail = proc.kill().await;
-                self.fail_turn(&session_id, format_rpc_error(&err, &stderr_tail))
-                    .await
+
+            match outcome {
+                Ok(stop) if stop == StopReason::Interrupted => {
+                    let _ = proc.kill().await;
+                    return self.finish_interrupted(&session_id).await;
+                }
+                Err(_) if turn_cancel.is_cancelled() => {
+                    let _ = proc.kill().await;
+                    return self.finish_interrupted(&session_id).await;
+                }
+                Ok(stop) => {
+                    self.park_kept_alive(&session_id, proc, config, &turn_cancel)
+                        .await;
+                    self.emit(AgentEvent::TurnEnd {
+                        session_id,
+                        stop_reason: stop.clone(),
+                    })
+                    .await;
+                    return Ok(stop);
+                }
+                Err(drive_err) => {
+                    let stderr_tail = proc.kill().await;
+                    if is_context_summarization_error(&drive_err.err) {
+                        // Never leave a wedged or 0-turn broken agy conversation persisted for
+                        // future turns to resume into the same failure loop.
+                        let _ = self.store.set_session_external_id(&session_id, None);
+                        if let Some(policy) = next_recovery_policy(open_mode) {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                agy_session = %agy_session_id,
+                                ?open_mode,
+                                next_policy = ?policy,
+                                error = %drive_err.err,
+                                "agy hit pre-invocation context summarization error; rotating to a fresh agy conversation"
+                            );
+                            next_policy = Some(policy);
+                            active_messages = drive_err.failed_messages;
+                            active_prior_history_len = drive_err.prior_history_len;
+                            continue;
+                        }
+                    }
+                    return self
+                        .fail_turn(&session_id, format_rpc_error(&drive_err.err, &stderr_tail))
+                        .await;
+                }
             }
         }
     }
@@ -1831,8 +2036,9 @@ impl AgyRuntime {
         bridge_tools: &[Arc<dyn Tool>],
         history: &[Message],
         prior_snapshot: &[Message],
+        policy: SessionOpenPolicy,
         cancel: &CancellationToken,
-    ) -> std::result::Result<LiveAgyProcess, BootError> {
+    ) -> std::result::Result<(LiveAgyProcess, OpenMode), BootError> {
         let session_id = config.session_id.as_str();
         let bridge = if bridge_tools.is_empty() {
             None
@@ -1898,7 +2104,7 @@ impl AgyRuntime {
         });
         let (conn, mut inbound) = AcpConnection::new(stdin, stdout);
 
-        let setup_res: std::result::Result<String, RpcError> = async {
+        let setup_res: std::result::Result<(String, OpenMode), RpcError> = async {
             with_timeout(
                 conn.request(
                     "initialize",
@@ -1922,7 +2128,7 @@ impl AgyRuntime {
                 meta["antigravity"]["eagerMcpServers"] = json!([TI_MCP_SERVER]);
             }
             let cwd = boot.working_dir.to_string_lossy().into_owned();
-            let agy_session = self
+            let (agy_session, open_mode) = self
                 .open_session(
                     &conn,
                     &mut inbound,
@@ -1933,29 +2139,33 @@ impl AgyRuntime {
                     boot.system_prompt.as_deref(),
                     prior_snapshot,
                     boot.additional_dirs.clone(),
+                    policy,
                     cancel,
                 )
                 .await?;
             self.configure_session(&conn, &agy_session, config, ext_cfg, cancel)
                 .await?;
-            Ok(agy_session)
+            Ok((agy_session, open_mode))
         }
         .await;
 
         match setup_res {
-            Ok(external_session_id) => Ok(LiveAgyProcess {
-                child,
-                conn,
-                inbound,
-                stderr_tail,
-                stderr_task,
-                bridge,
-                key: KeepAliveKey {
-                    external_session_id,
-                    binary: boot.binary.clone(),
-                    working_dir: boot.working_dir.clone(),
+            Ok((external_session_id, open_mode)) => Ok((
+                LiveAgyProcess {
+                    child,
+                    conn,
+                    inbound,
+                    stderr_tail,
+                    stderr_task,
+                    bridge,
+                    key: KeepAliveKey {
+                        external_session_id,
+                        binary: boot.binary.clone(),
+                        working_dir: boot.working_dir.clone(),
+                    },
                 },
-            }),
+                open_mode,
+            )),
             Err(err) => {
                 let proc = LiveAgyProcess {
                     child,
@@ -1992,8 +2202,9 @@ impl AgyRuntime {
         bridge_tools: &[Arc<dyn Tool>],
         history: &[Message],
         prior_snapshot: &[Message],
+        policy: SessionOpenPolicy,
         cancel: &CancellationToken,
-    ) -> std::result::Result<LiveAgyProcess, BootError> {
+    ) -> std::result::Result<(LiveAgyProcess, OpenMode), BootError> {
         let session_id = config.session_id.as_str();
         let backoff = self.timings.lock().expect("timings poisoned").auth_retry_backoff;
 
@@ -2008,6 +2219,7 @@ impl AgyRuntime {
                     bridge_tools,
                     history,
                     prior_snapshot,
+                    policy,
                     cancel,
                 )
                 .await
@@ -2125,10 +2337,11 @@ impl AgyRuntime {
         config: &AgentRunConfig,
         agy_session: &str,
         user_messages: Vec<Message>,
+        initial_prior_history_len: usize,
         cancel: &CancellationToken,
         force_kill: &CancellationToken,
         worker_pid: Option<u32>,
-    ) -> std::result::Result<StopReason, RpcError> {
+    ) -> std::result::Result<StopReason, PromptDriveError> {
         let session_id = config.session_id.as_str();
         let steer_notify = Arc::new(tokio::sync::Notify::new());
         self.steer_notifiers
@@ -2141,7 +2354,9 @@ impl AgyRuntime {
             notify: steer_notify.clone(),
         };
         let mut acc = TurnAccumulator::new();
-        let mut prompt = prompt_blocks(&user_messages);
+        let mut current_messages = user_messages;
+        let mut prompt_prior_history_len = initial_prior_history_len;
+        let mut prompt = prompt_blocks(&current_messages);
         loop {
             match self
                 .run_prompt(
@@ -2152,6 +2367,8 @@ impl AgyRuntime {
                     config,
                     agy_session,
                     prompt,
+                    &mut current_messages,
+                    &mut prompt_prior_history_len,
                     cancel,
                     force_kill,
                     worker_pid,
@@ -2177,12 +2394,16 @@ impl AgyRuntime {
                     let pid_str = worker_pid
                         .map(|p| format!(" (worker pid {p})"))
                         .unwrap_or_default();
-                    return Err(RpcError {
-                        code: RPC_IDLE_HANG_TIMEOUT,
-                        message: format!(
-                            "{ACP_IDLE_HANG_ERROR_MARKER}: turn had no activity for {}s{pid_str}; terminated wedged agy acp worker",
-                            idle_duration.as_secs(),
-                        ),
+                    return Err(PromptDriveError {
+                        err: RpcError {
+                            code: RPC_IDLE_HANG_TIMEOUT,
+                            message: format!(
+                                "{ACP_IDLE_HANG_ERROR_MARKER}: turn had no activity for {}s{pid_str}; terminated wedged agy acp worker",
+                                idle_duration.as_secs(),
+                            ),
+                        },
+                        failed_messages: current_messages,
+                        prior_history_len: prompt_prior_history_len,
                     });
                 }
                 PromptEnd::Failed(err) => {
@@ -2190,11 +2411,25 @@ impl AgyRuntime {
                         self.append_and_persist_message(session_id, history, msg)
                             .await;
                     }
-                    return Err(err);
+                    return Err(PromptDriveError {
+                        err,
+                        failed_messages: current_messages,
+                        prior_history_len: prompt_prior_history_len,
+                    });
                 }
                 PromptEnd::Done(result) => {
                     let mut stop = map_stop_reason(result.get("stopReason").and_then(Value::as_str));
                     if let Some(mut msg) = acc.flush(parse_prompt_usage(&result)) {
+                        if let Some(err_text) = synthetic_agy_context_summarization_error(&msg) {
+                            return Err(PromptDriveError {
+                                err: RpcError {
+                                    code: RPC_CONTEXT_SUMMARIZATION_NO_CHAT_MODEL,
+                                    message: err_text,
+                                },
+                                failed_messages: current_messages,
+                                prior_history_len: prompt_prior_history_len,
+                            });
+                        }
                         msg.stop_reason = Some(stop.clone());
                         self.append_and_persist_message(session_id, history, msg)
                             .await;
@@ -2206,11 +2441,13 @@ impl AgyRuntime {
                         }
                         return Ok(stop);
                     }
+                    prompt_prior_history_len = history.len();
                     for m in &queued {
                         self.append_and_persist_message(session_id, history, m.clone())
                             .await;
                     }
-                    prompt = prompt_blocks(&queued);
+                    current_messages = queued;
+                    prompt = prompt_blocks(&current_messages);
                 }
             }
         }
@@ -4190,6 +4427,362 @@ done
         assert!(
             !pid_is_alive(expected_pid),
             "wedged worker PID {expected_pid} must be dead after force_reset_worker"
+        );
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_handoff_budget_accounts_for_system_prompt_size() {
+        assert_eq!(initial_handoff_budget_bytes(0), MAX_HANDOFF_HISTORY_BYTES);
+        assert_eq!(
+            initial_handoff_budget_bytes(2 * 1024),
+            MAX_HANDOFF_HISTORY_BYTES
+        );
+        assert_eq!(initial_handoff_budget_bytes(16 * 1024), 16 * 1024);
+        assert_eq!(
+            initial_handoff_budget_bytes(28 * 1024),
+            MIN_HANDOFF_HISTORY_BYTES
+        );
+        assert_eq!(
+            initial_handoff_budget_bytes(128 * 1024),
+            MIN_HANDOFF_HISTORY_BYTES
+        );
+    }
+
+    #[test]
+    fn format_prior_history_handoff_with_budget_respects_zero_and_small_budgets() {
+        let huge = "x".repeat(10_000);
+        let history = vec![
+            Message::user_text("early turn"),
+            Message::user_text(huge),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "latest reply".into(),
+            }]),
+        ];
+
+        assert!(format_prior_history_handoff_with_budget(&history, 0).is_none());
+
+        let small = format_prior_history_handoff_with_budget(&history, 512).unwrap();
+        assert!(small.contains("latest reply"), "{small}");
+        assert!(
+            !small.contains("early turn"),
+            "small budget must omit earlier turns: {small}"
+        );
+        assert!(
+            small.len() < 1500,
+            "small budget must clip huge entries, got {} bytes",
+            small.len()
+        );
+    }
+
+    #[test]
+    fn synthetic_context_summarization_error_detection_avoids_false_positives() {
+        let real_err = Message::assistant(vec![ContentBlock::Text {
+            text: "⚠ agent executor error: pre-invocation hook: context summarization: sync trigger: last generator metadata has no chat model".into(),
+        }]);
+        assert!(synthetic_agy_context_summarization_error(&real_err).is_some());
+
+        let no_symbol = Message::assistant(vec![ContentBlock::Text {
+            text: "agent executor error: pre-invocation hook: context summarization: sync trigger: last generator metadata has no chat model".into(),
+        }]);
+        assert!(synthetic_agy_context_summarization_error(&no_symbol).is_some());
+
+        // Normal assistant reply quoting the error (has usage) must NOT match.
+        let mut with_usage = real_err.clone();
+        with_usage.usage = Some(horsie_core::Usage {
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+        });
+        assert!(synthetic_agy_context_summarization_error(&with_usage).is_none());
+
+        // Prose mentioning the error even without usage must NOT match.
+        let prose = Message::assistant(vec![ContentBlock::Text {
+            text: "The log shows: ⚠ agent executor error: pre-invocation hook: context summarization: sync trigger: last generator metadata has no chat model".into(),
+        }]);
+        assert!(synthetic_agy_context_summarization_error(&prose).is_none());
+
+        // Message with Thinking block must NOT match.
+        let with_thinking = Message::assistant(vec![
+            ContentBlock::Thinking {
+                text: "hmm".into(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "⚠ agent executor error: pre-invocation hook: context summarization: sync trigger: last generator metadata has no chat model".into(),
+            },
+        ]);
+        assert!(synthetic_agy_context_summarization_error(&with_thinking).is_none());
+
+        // Unrelated agent executor error must NOT match.
+        let other_err = Message::assistant(vec![ContentBlock::Text {
+            text: "⚠ agent executor error: transient network reset".into(),
+        }]);
+        assert!(synthetic_agy_context_summarization_error(&other_err).is_none());
+    }
+
+    #[test]
+    fn next_recovery_policy_progresses_and_terminates() {
+        assert_eq!(
+            next_recovery_policy(OpenMode::Existing),
+            Some(SessionOpenPolicy::ForceFresh {
+                handoff_budget: None
+            })
+        );
+        assert_eq!(
+            next_recovery_policy(OpenMode::Fresh {
+                handoff_budget: MAX_HANDOFF_HISTORY_BYTES
+            }),
+            Some(SessionOpenPolicy::ForceFresh {
+                handoff_budget: Some(FALLBACK_TRIMMED_HANDOFF_BYTES)
+            })
+        );
+        assert_eq!(
+            next_recovery_policy(OpenMode::Fresh {
+                handoff_budget: FALLBACK_TRIMMED_HANDOFF_BYTES
+            }),
+            Some(SessionOpenPolicy::ForceFresh {
+                handoff_budget: Some(0)
+            })
+        );
+        assert_eq!(
+            next_recovery_policy(OpenMode::Fresh { handoff_budget: 0 }),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wedged_resumed_session_rotates_to_fresh_conversation_on_synthetic_summarization_error()
+    {
+        let dir = temp_dir("ti-agy-wedged-resume");
+        let script_body = r#"#!/bin/sh
+LOG="$(dirname "$0")/requests.log"
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+SESS=""
+while IFS= read -r line; do
+  echo "$line" >> "$LOG"
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/resume"'*)
+      SESS="wedged-agy-1"
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/new"'*)
+      SESS="agy-fresh-2"
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-fresh-2\"}}" ;;
+    *'"method":"session/set_'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*)
+      if [ "$SESS" = "wedged-agy-1" ]; then
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"wedged-agy-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ agent executor error: pre-invocation hook: context summarization: sync trigger: last generator metadata has no chat model"}}}}'
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}"
+      else
+        echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-fresh-2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Recovered on fresh session"}}}}'
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":42,\"outputTokens\":8}}}"
+      fi ;;
+  esac
+done
+"#;
+        let script = write_script(&dir, script_body);
+        let (store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        store
+            .set_session_external_id(&session_id, Some("wedged-agy-1"))
+            .unwrap();
+
+        let mut history = vec![
+            Message::user_text("Previous turn before wedge."),
+            Message::assistant(vec![ContentBlock::Text {
+                text: "Previous assistant reply.".into(),
+            }]),
+        ];
+
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("Wake up and check inbox.")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+
+        // External session rotated away from the wedged conversation.
+        let meta = store.get_session(&session_id).unwrap().unwrap();
+        assert_eq!(meta.external_session_id.as_deref(), Some("agy-fresh-2"));
+
+        // Transcript must NOT contain the synthetic executor error, and user message must not duplicate.
+        let user_wakes = history
+            .iter()
+            .filter(|m| {
+                m.role == Role::User
+                    && m.content.iter().any(|b| {
+                        matches!(b, ContentBlock::Text { text } if text == "Wake up and check inbox.")
+                    })
+            })
+            .count();
+        assert_eq!(user_wakes, 1, "user prompt should not be duplicated on retry");
+
+        let assistant_texts: Vec<String> = history
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .flat_map(|m| m.content.iter())
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !assistant_texts
+                .iter()
+                .any(|t| t.contains("last generator metadata has no chat model")),
+            "synthetic executor error must not be persisted: {assistant_texts:?}"
+        );
+        assert!(
+            assistant_texts
+                .iter()
+                .any(|t| t.contains("Recovered on fresh session")),
+            "missing recovered reply: {assistant_texts:?}"
+        );
+
+        let log = std::fs::read_to_string(dir.join("requests.log")).unwrap();
+        assert!(log.contains(r#""method":"session/resume""#), "{log}");
+        assert!(log.contains(r#""method":"session/new""#), "{log}");
+        assert!(log.contains("prior_conversation_history"), "{log}");
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fresh_handoff_trims_and_omits_history_on_repeated_summarization_rpc_error() {
+        let dir = temp_dir("ti-agy-trim-fallback");
+        let script_body = r#"#!/bin/sh
+LOG="$(dirname "$0")/requests.log"
+COUNT_FILE="$(dirname "$0")/new_count"
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+HAS_HANDOFF=0
+SESS=""
+while IFS= read -r line; do
+  echo "$line" >> "$LOG"
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/new"'*)
+      n=$(cat "$COUNT_FILE" 2>/dev/null || echo 0)
+      n=$((n + 1))
+      echo "$n" > "$COUNT_FILE"
+      SESS="agy-try-$n"
+      case "$line" in
+        *prior_conversation_history*) HAS_HANDOFF=1 ;;
+        *) HAS_HANDOFF=0 ;;
+      esac
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"$SESS\"}}" ;;
+    *'"method":"session/set_'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*)
+      if [ "$HAS_HANDOFF" = "1" ]; then
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32603,\"message\":\"pre-invocation hook: context summarization: sync trigger: last generator metadata has no chat model\"}}"
+      else
+        echo "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$SESS\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Succeeded without handoff\"}}}}"
+        echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":20,\"outputTokens\":5}}}"
+      fi ;;
+  esac
+done
+"#;
+        let script = write_script(&dir, script_body);
+        let (store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+
+        // Long prior history (> 10 KiB) so initial handoff > 4 KiB triggers full -> 4 KiB -> 0 B ladder.
+        let mut history: Vec<Message> = (0..12)
+            .map(|i| Message::user_text(format!("turn {i}: {}", "a".repeat(1200))))
+            .collect();
+
+        let stop = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("Please proceed.")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::EndTurn);
+
+        // Expect 3 session/new attempts: initial (24 KiB) -> trimmed (4 KiB) -> omitted (0 B).
+        let new_count: usize = std::fs::read_to_string(dir.join("new_count"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(new_count, 3, "expected 3 fresh session/new attempts");
+
+        let meta = store.get_session(&session_id).unwrap().unwrap();
+        assert_eq!(meta.external_session_id.as_deref(), Some("agy-try-3"));
+        assert!(history.iter().any(|m| {
+            m.role == Role::Assistant
+                && m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("Succeeded without handoff"))
+                })
+        }));
+
+        runtime.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unrecoverable_summarization_error_clears_external_id_and_fails_turn() {
+        let dir = temp_dir("ti-agy-unrecoverable");
+        let script_body = r#"#!/bin/sh
+id_of() { printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'; }
+while IFS= read -r line; do
+  id=$(id_of "$line")
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
+    *'"method":"session/new"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"agy-broken-1\"}}" ;;
+    *'"method":"session/set_'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/prompt"'*)
+      echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-broken-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ agent executor error: pre-invocation hook: context summarization: sync trigger: last generator metadata has no chat model"}}}}'
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
+  esac
+done
+"#;
+        let script = write_script(&dir, script_body);
+        let (store, runtime, _space_id, session_id) = setup(&dir.join("data"), &script);
+        let mut history = Vec::new();
+
+        let err = runtime
+            .run_turn_with_messages(
+                &run_config(&session_id, &dir, PermissionMode::FullAuto),
+                &mut history,
+                vec![Message::user_text("hello")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("last generator metadata has no chat model"),
+            "unexpected error: {err}"
+        );
+
+        // Must clear external_session_id so the next turn does not resume the broken 0-turn session.
+        let meta = store.get_session(&session_id).unwrap().unwrap();
+        assert_eq!(meta.external_session_id, None);
+        assert!(
+            !history.iter().any(|m| m.role == Role::Assistant),
+            "synthetic executor error must not be persisted as an assistant turn"
         );
 
         runtime.shutdown().await;
