@@ -768,6 +768,12 @@ fn parse_mentions(message: &str, spaces: &[SpaceMeta]) -> ParsedCommsTargets {
     }
 }
 
+/// The body `send_comms_message` dispatches for `message`: leading and trailing standalone
+/// `@<alias>` / `@all` mentions stripped (see [`parse_mentions`]).
+pub fn strip_comms_mentions(message: &str, spaces: &[SpaceMeta]) -> String {
+    parse_mentions(message, spaces).stripped_body
+}
+
 fn resolve_single_alias(alias_raw: &str, spaces: &[SpaceMeta]) -> Result<Option<String>, String> {
     let trimmed = alias_raw.trim().trim_start_matches('@').trim();
     if trimmed.is_empty() {

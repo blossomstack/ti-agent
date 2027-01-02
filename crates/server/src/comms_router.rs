@@ -14,7 +14,7 @@ use horsie_core::{
     Message, ModelProvider, ModelRequest, ModelStreamEvent, ProviderRegistry, SpaceMeta,
     ThinkingLevel,
 };
-use horsie_extensions::{ROOT_SPACE_ID, SessionStore};
+use horsie_extensions::{CommsFeedItemRecord, ROOT_SPACE_ID, SessionStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -248,6 +248,58 @@ pub fn build_routing_request(
     message: &str,
     attachment_filenames: Vec<String>,
 ) -> CommsRoutingRequest {
+    let targets = build_routing_targets(store, spaces);
+
+    let mut recent = store
+        .list_comms_feed(None, None, COMMS_ROUTER_HISTORY_LIMIT)
+        .unwrap_or_default();
+    // `list_comms_feed` returns newest-first; reverse so the LLM reads oldest -> newest.
+    recent.reverse();
+    let recent_messages = routing_history_entries(recent, Utc::now());
+
+    CommsRoutingRequest {
+        targets,
+        recent_messages,
+        message: message.trim().to_string(),
+        attachment_filenames,
+    }
+}
+
+/// Maps oldest-first Comms feed items to the compact history entries the router sees, with
+/// relative ages measured from `now`.
+pub fn routing_history_entries(
+    items_oldest_first: Vec<CommsFeedItemRecord>,
+    now: DateTime<Utc>,
+) -> Vec<CommsRouterHistoryEntry> {
+    items_oldest_first
+        .into_iter()
+        .map(|item| CommsRouterHistoryEntry {
+            sender_name: item.sender_name,
+            recipient_alias: item.recipient_alias,
+            snippet: truncate_snippet(&item.body, COMMS_ROUTER_SNIPPET_MAX_CHARS),
+            relative_age: format_relative_age(&item.created_at, now),
+        })
+        .collect()
+}
+
+/// Returns the router's history window as of a past feed item: the last
+/// [`COMMS_ROUTER_HISTORY_LIMIT`] items strictly before `(created_at, id)`, oldest-first.
+///
+/// `items_oldest_first` must be sorted `created_at ASC, id ASC` (the reverse of
+/// `list_comms_feed`'s order), so the window matches what the live tail was at that point.
+pub fn feed_history_before<'a>(
+    items_oldest_first: &'a [CommsFeedItemRecord],
+    created_at: &str,
+    id: &str,
+) -> &'a [CommsFeedItemRecord] {
+    let end = items_oldest_first
+        .partition_point(|item| (item.created_at.as_str(), item.id.as_str()) < (created_at, id));
+    &items_oldest_first[end.saturating_sub(COMMS_ROUTER_HISTORY_LIMIT)..end]
+}
+
+/// Builds the router's candidate target list (name, tags, description) for every space that
+/// has a maintainer bot.
+pub fn build_routing_targets(store: &SessionStore, spaces: &[SpaceMeta]) -> Vec<CommsRouterTarget> {
     let mut targets = Vec::new();
     for space in spaces {
         let Some(bot) = store.get_space_bot(&space.id).ok().flatten() else {
@@ -285,30 +337,7 @@ pub fn build_routing_request(
             description,
         });
     }
-
-    let now = Utc::now();
-    let mut recent = store
-        .list_comms_feed(None, None, COMMS_ROUTER_HISTORY_LIMIT)
-        .unwrap_or_default();
-    // `list_comms_feed` returns newest-first; reverse so the LLM reads oldest -> newest.
-    recent.reverse();
-
-    let recent_messages = recent
-        .into_iter()
-        .map(|item| CommsRouterHistoryEntry {
-            sender_name: item.sender_name,
-            recipient_alias: item.recipient_alias,
-            snippet: truncate_snippet(&item.body, COMMS_ROUTER_SNIPPET_MAX_CHARS),
-            relative_age: format_relative_age(&item.created_at, now),
-        })
-        .collect();
-
-    CommsRoutingRequest {
-        targets,
-        recent_messages,
-        message: message.trim().to_string(),
-        attachment_filenames,
-    }
+    targets
 }
 
 /// Formats the compact user prompt sent to the light routing model.
@@ -1009,6 +1038,64 @@ mod tests {
             "untagged target should omit [tags: ...]: {prompt}"
         );
         assert!(!prompt.contains("Beta [tags:"));
+    }
+
+    fn feed_item(id: &str, created_at: &str) -> CommsFeedItemRecord {
+        CommsFeedItemRecord {
+            id: id.into(),
+            source_kind: "user_to_maintainer".into(),
+            created_at: created_at.into(),
+            sender_type: "user".into(),
+            sender_name: "You".into(),
+            sender_icon: None,
+            sender_space_id: None,
+            sender_space_name: None,
+            recipient_alias: "@Infra".into(),
+            recipient_space_id: Some("s-infra".into()),
+            recipient_space_name: Some("Infra".into()),
+            recipient_session_id: None,
+            recipient_session_title: None,
+            subject: None,
+            body: format!("body {id}"),
+            kind: None,
+            thread_id: None,
+            hop_count: None,
+            attachments: Vec::new(),
+            routed_by: None,
+        }
+    }
+
+    #[test]
+    fn feed_history_before_takes_last_window_strictly_before_the_item() {
+        let at = |m: u32| format!("2027-01-01T00:{m:02}:00+00:00");
+        let mut items: Vec<CommsFeedItemRecord> = (0..12)
+            .map(|i| feed_item(&format!("m{i:02}"), &at(i)))
+            .collect();
+        // Same-timestamp tie broken by id, matching `ORDER BY created_at, id`.
+        items.insert(6, feed_item("m05b", &at(5)));
+
+        let ids = |w: &[CommsFeedItemRecord]| w.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        assert!(feed_history_before(&items, &at(0), "m00").is_empty());
+        assert_eq!(
+            ids(feed_history_before(&items, &at(3), "m03")),
+            vec!["m00", "m01", "m02"]
+        );
+        assert_eq!(
+            ids(feed_history_before(&items, &at(5), "m05b")),
+            vec!["m00", "m01", "m02", "m03", "m04", "m05"]
+        );
+        let window = feed_history_before(&items, &at(11), "m11");
+        assert_eq!(window.len(), COMMS_ROUTER_HISTORY_LIMIT);
+        assert_eq!(window.first().unwrap().id, "m04");
+        assert_eq!(window.last().unwrap().id, "m10");
+
+        let now = DateTime::parse_from_rfc3339("2027-01-01T00:11:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let entries = routing_history_entries(window.to_vec(), now);
+        assert_eq!(entries.first().unwrap().relative_age, "7m ago");
+        assert_eq!(entries.last().unwrap().relative_age, "1m ago");
+        assert_eq!(entries.last().unwrap().snippet, "body m10");
     }
 
     #[test]

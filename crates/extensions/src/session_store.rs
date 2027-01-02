@@ -1733,6 +1733,40 @@ impl SessionStore {
         Ok(store)
     }
 
+    /// Opens an existing data dir's database strictly read-only, for offline dev tools.
+    ///
+    /// Unlike [`SessionStore::open`], this creates no directories, runs no schema setup or
+    /// migrations, and the connection is opened `SQLITE_OPEN_READ_ONLY` with `query_only`, so
+    /// any write attempt fails. Only read methods are meaningful on the returned store.
+    pub fn open_read_only(data_dir: impl AsRef<Path>) -> Result<Arc<Self>> {
+        use rusqlite::OpenFlags;
+        let data_dir = data_dir.as_ref();
+        let db_path = horsie_core::resolve_db_path(data_dir);
+        if !db_path.is_file() {
+            return Err(AgentError::Storage(format!(
+                "no database at {}",
+                db_path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| AgentError::Storage(format!("failed to open sqlite db read-only: {e}")))?;
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
+            .map_err(|e| AgentError::Storage(format!("failed to configure sqlite pragmas: {e}")))?;
+        Ok(Arc::new(Self {
+            db: Mutex::new(conn),
+            data_dir: data_dir.to_path_buf(),
+            sessions_dir: data_dir.join("sessions"),
+            bots_dir: data_dir.join("bots"),
+            spaces_dir: data_dir.join("spaces"),
+            workspaces_dir: data_dir.join("workspaces"),
+            metrics: RwLock::new(None),
+            running_sessions: RwLock::new(None),
+        }))
+    }
+
     /// Deterministic `agent_profiles.id` for a space.
     pub fn space_profile_id(space_id: &str) -> String {
         format!("space:{space_id}")

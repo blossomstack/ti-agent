@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "horsie-server"
 path = "src/main.rs"
 
+[[example]]
+name = "comms_routing_dump"
+test = true
+
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
